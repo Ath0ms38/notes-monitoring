@@ -1,0 +1,20 @@
+services:
+  notes-monitoring:
+    image: ghcr.io/ath0ms38/notes-monitoring:latest
+    # Pour build local, décommenter la ligne suivante :
+    # build: .
+    container_name: notes-monitoring
+    restart: unless-stopped
+    environment:
+      - MDW_USERNAME=e1786u
+      - MDW_PASSWORD=CHANGE_ME
+      - WEBHOOK_ALERT_URL=https://discord.com/api/webhooks/CHANGE_ME
+      - WEBHOOK_DETAIL_URL=https://discord.com/api/webhooks/CHANGE_ME
+      - CHECK_INTERVAL_MINUTES=10
+    volumes:
+      - notes-data:/app/data
+      - notes-screenshots:/app/screenshots
+
+volumes:
+  notes-data:
+  notes-screenshots:

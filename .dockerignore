@@ -1,0 +1,12 @@
+.env
+data/
+screenshots/
+downloaded_site/
+.git/
+.github/
+__pycache__/
+*.pyc
+.venv/
+*.md
+.gitignore
+.env.example
