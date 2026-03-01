@@ -12,21 +12,13 @@ logger = logging.getLogger(__name__)
 CAS_LOGIN_URL = "https://mdw.univ-lorraine.fr/"
 MDW_NOTES_URL = "https://mdw.univ-lorraine.fr/#!notesView"
 
-# Table columns in the detail notes view:
-# Code | Libellé | Session 1 | Résultat | Session 2 | Résultat | Rang
-COL_CODE = 0
-COL_LABEL = 1
-COL_SESSION1 = 2
-COL_RESULT1 = 3
-COL_SESSION2 = 4
-COL_RESULT2 = 5
-COL_RANK = 6
+MAX_RETRIES = 3
 
 
 def login_cas(page: Page, username: str, password: str) -> bool:
     """Authenticate via CAS (Central Authentication Service)."""
     logger.info("Navigating to MDW (will redirect to CAS login)...")
-    page.goto(CAS_LOGIN_URL, wait_until="networkidle", timeout=30000)
+    page.goto(CAS_LOGIN_URL, wait_until="domcontentloaded", timeout=30000)
 
     if "auth.univ-lorraine.fr" in page.url or "login" in page.url.lower():
         logger.info("CAS login page detected, entering credentials...")
@@ -52,7 +44,7 @@ def login_cas(page: Page, username: str, password: str) -> bool:
 def navigate_to_notes(page: Page) -> bool:
     """Navigate to the detailed notes view for 3ème année."""
     logger.info("Navigating to notes view...")
-    page.goto(MDW_NOTES_URL, wait_until="networkidle", timeout=30000)
+    page.goto(MDW_NOTES_URL, wait_until="domcontentloaded", timeout=30000)
     page.wait_for_timeout(3000)
 
     try:
@@ -64,22 +56,34 @@ def navigate_to_notes(page: Page) -> bool:
 
     page.wait_for_timeout(3000)
 
-    # Click on "3ème année" to open the detail view
-    try:
-        _click_formation(page)
-        return True
-    except Exception as e:
-        logger.error(f"Failed to navigate to notes: {e}")
-        return False
+    # Click on "3ème année" and verify the detail modal opens
+    for attempt in range(1, MAX_RETRIES + 1):
+        logger.info(f"Attempting to open detail view (attempt {attempt}/{MAX_RETRIES})...")
+
+        if _click_formation(page):
+            if _verify_detail_view(page):
+                logger.info("Detail notes view confirmed open!")
+                return True
+            else:
+                logger.warning(f"Detail view did not open on attempt {attempt}")
+                _dismiss_dialogs(page)
+                if attempt < MAX_RETRIES:
+                    page.goto(MDW_NOTES_URL, wait_until="domcontentloaded", timeout=30000)
+                    page.wait_for_timeout(3000)
+        else:
+            logger.warning(f"Could not click formation on attempt {attempt}")
+
+    logger.error("Failed to open detail notes view after all retries")
+    return False
 
 
-def _click_formation(page: Page):
+def _click_formation(page: Page) -> bool:
     """Click on the correct formation to open the detail notes view."""
     page.wait_for_timeout(2000)
 
     selectors_to_try = [
-        "text=Ingénieur Télécom",
         "text=3ème année",
+        "text=Ingénieur Télécom",
         "text=3A",
         "text=APP",
     ]
@@ -90,56 +94,150 @@ def _click_formation(page: Page):
             if element.is_visible(timeout=2000):
                 logger.info(f"Found formation element: {selector}")
                 element.click()
-                page.wait_for_timeout(3000)
-                return
+                page.wait_for_timeout(5000)
+                return True
         except Exception:
             continue
 
-    logger.warning("Could not find specific formation link - page may already show notes")
+    logger.warning("Could not find any formation element to click")
+    return False
+
+
+def _verify_detail_view(page: Page) -> bool:
+    """Verify that the detail notes modal is actually open."""
+    try:
+        detail_header = page.locator("text=Détail des notes")
+        if detail_header.is_visible(timeout=3000):
+            return True
+    except Exception:
+        pass
+
+    # Fallback: check for detail course codes (e.g. 9JEJ0N37)
+    try:
+        content = page.content()
+        detail_code_pattern = re.compile(r'\b\d[A-Z]{2}J0N\d{2}\b')
+        if detail_code_pattern.search(content):
+            return True
+    except Exception:
+        pass
+
+    return False
+
+
+def _dismiss_dialogs(page: Page):
+    """Try to close any dialogs that might be blocking."""
+    try:
+        for selector in ["text=Fermer", ".v-window-closebox"]:
+            btn = page.locator(selector).first
+            if btn.is_visible(timeout=1000):
+                btn.click()
+                page.wait_for_timeout(1000)
+                return
+    except Exception:
+        pass
+
+
+def _find_detail_table(page: Page):
+    """
+    Find the detail notes table by looking for the header row
+    containing 'Code' and 'Libellé'.
+    Vaadin renders header and body as SEPARATE <table> elements,
+    so we find the header table, then grab data from the next table.
+    Returns (header_texts, data_rows) or (None, None) if not found.
+    """
+    all_tables = page.query_selector_all("table")
+    for i, table in enumerate(all_tables):
+        rows = table.query_selector_all("tr")
+        if not rows:
+            continue
+        # Check header row for 'Code' and 'Libellé'
+        header_cells = rows[0].query_selector_all("td, th")
+        header_texts = [c.inner_text().strip() for c in header_cells]
+        if "Code" in header_texts and "Libellé" in header_texts:
+            # If this table has data rows beyond the header, use them
+            if len(rows) > 1:
+                return header_texts, rows[1:]
+
+            # Otherwise, Vaadin puts data in the NEXT table
+            if i + 1 < len(all_tables):
+                next_table = all_tables[i + 1]
+                data_rows = next_table.query_selector_all("tr")
+                if data_rows:
+                    logger.info(f"Found header in table {i}, data in table {i+1} ({len(data_rows)} rows)")
+                    return header_texts, data_rows
+
+    return None, None
 
 
 def extract_grades(page: Page) -> list[dict]:
     """
     Extract grades from the detail notes view.
-    Focuses on the modal/detail table (not the summary list).
-    Returns a list of structured grade dictionaries.
+    Dynamically detects column positions from the header row.
     """
     logger.info("Extracting grades from page...")
     page.wait_for_timeout(2000)
 
-    # Save debug screenshot
     page.screenshot(path="screenshots/grades_page.png", full_page=True)
     logger.info("Screenshot saved to screenshots/grades_page.png")
 
+    # Find the correct table by matching header columns
+    header_texts, data_rows = _find_detail_table(page)
+
+    if header_texts is None or data_rows is None:
+        logger.error("Could not find detail notes table (no table with 'Code'+'Libellé' header)")
+        return []
+
+    # Dynamically map column positions from header
+    col_map = {}
+    for i, h in enumerate(header_texts):
+        h_lower = h.lower().strip()
+        if h_lower == "code":
+            col_map["code"] = i
+        elif h_lower == "libellé" or h_lower == "libelle":
+            col_map["label"] = i
+        elif h_lower == "session 1" and "session1" not in col_map:
+            col_map["session1"] = i
+        elif h_lower == "résultat" or h_lower == "resultat":
+            if "result1" not in col_map:
+                col_map["result1"] = i
+            else:
+                col_map["result2"] = i
+        elif h_lower == "session 2":
+            col_map["session2"] = i
+        elif h_lower == "rang":
+            col_map["rank"] = i
+
+    logger.info(f"Header: {header_texts}")
+    logger.info(f"Column mapping: {col_map}")
+
     grades = []
-
-    # The detail view is shown in a modal/popup with a table
-    # Look for table rows in the detail view
-    rows = page.query_selector_all("table tr")
-
-    if not rows:
-        rows = page.query_selector_all(".v-table-body tr, .v-treetable-body tr")
-
-    for row in rows:
+    for row in data_rows:
         cells = row.query_selector_all("td")
         if len(cells) < 3:
             continue
 
-        texts = [cell.inner_text().strip() for cell in cells]
-
-        # Skip empty rows
+        texts = [c.inner_text().strip() for c in cells]
         if not any(t for t in texts):
             continue
 
-        code = texts[COL_CODE] if len(texts) > COL_CODE else ""
-        label = texts[COL_LABEL] if len(texts) > COL_LABEL else ""
-        session1 = texts[COL_SESSION1] if len(texts) > COL_SESSION1 else ""
-        result1 = texts[COL_RESULT1] if len(texts) > COL_RESULT1 else ""
-        session2 = texts[COL_SESSION2] if len(texts) > COL_SESSION2 else ""
-        result2 = texts[COL_RESULT2] if len(texts) > COL_RESULT2 else ""
-        rank = texts[COL_RANK] if len(texts) > COL_RANK else ""
+        def get_col(name):
+            idx = col_map.get(name)
+            if idx is not None and idx < len(texts):
+                return texts[idx]
+            return ""
 
-        # Determine the grade value: prefer session1 note
+        code = get_col("code")
+        label = get_col("label")
+        session1 = get_col("session1")
+        result1 = get_col("result1")
+        session2 = get_col("session2")
+        result2 = get_col("result2")
+        rank = get_col("rank")
+
+        # Skip non-detail rows (summary with slashes like 9JINJ0/502)
+        if not _is_detail_row(code):
+            continue
+
         grade_value = _parse_grade(session1) or _parse_grade(session2)
 
         grade_entry = {
@@ -155,15 +253,9 @@ def extract_grades(page: Page) -> list[dict]:
         }
         grades.append(grade_entry)
 
-    # Filter: keep only rows from the detail view (those with proper course codes)
-    # Detail view codes look like: 9JEJ0N37, 9JEJ0N37EX, 0JUJ0N01, etc.
-    detail_grades = [g for g in grades if _is_detail_row(g["code"])]
-
-    if detail_grades:
-        grades = detail_grades
-        logger.info(f"Filtered to {len(grades)} detail entries")
-    else:
-        logger.warning("Could not identify detail rows, keeping all entries")
+    if not grades:
+        logger.error("No detail rows extracted! Returning empty to avoid false alerts.")
+        return []
 
     logger.info(f"Extracted {len(grades)} grade entries")
 
@@ -179,7 +271,6 @@ def _parse_grade(text: str) -> str:
     """Parse a grade value from text (e.g., '15.5', '7', '12,5')."""
     if not text:
         return ""
-    # Match numbers like 15.5, 7, 12,5, 20
     match = re.match(r'^(\d{1,2}(?:[.,]\d{1,2})?)$', text.strip())
     if match:
         return match.group(1).replace(',', '.')
@@ -187,26 +278,20 @@ def _parse_grade(text: str) -> str:
 
 
 def _is_detail_row(code: str) -> bool:
-    """Check if a code belongs to the detail notes view (not the summary list)."""
+    """Check if a code belongs to the detail view (not the summary)."""
     if not code:
         return False
-    # Detail codes are alphanumeric like 9JEJ0N37, 0JUJ0N01, 9JEJ0N37EX
-    # Summary codes look like years (2025/2026) or contain slashes (9JINJ0/502)
     if "/" in code:
         return False
     if re.match(r'^\d{4}/', code):
         return False
-    # Must start with a digit and contain letters
     if re.match(r'^\d+[A-Z]', code):
         return True
     return False
 
 
 def scrape_grades(page: Page, username: str, password: str) -> list[dict] | None:
-    """
-    Full scraping pipeline: login → navigate → extract.
-    Returns list of grades or None on failure.
-    """
+    """Full scraping pipeline: login → navigate → extract."""
     if not login_cas(page, username, password):
         return None
 
