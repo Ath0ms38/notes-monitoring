@@ -6,7 +6,7 @@ COPY --from=ghcr.io/astral-sh/uv:0.8.17 /uv /usr/local/bin/uv
 WORKDIR /app
 
 # Les dépendances d'abord, pour profiter du cache de couches
-COPY pyproject.toml uv.lock README.md ./
+COPY pyproject.toml uv.lock ./
 RUN uv sync --no-dev --frozen --no-install-project
 
 # ── Étape d'exécution ──
