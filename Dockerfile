@@ -1,58 +1,39 @@
-# ── Build stage ──
+# ── Étape de build : résolution des dépendances avec uv ──
 FROM python:3.11-slim AS builder
 
-# Install uv
-COPY --from=ghcr.io/astral-sh/uv:latest /uv /usr/local/bin/uv
+COPY --from=ghcr.io/astral-sh/uv:0.8.17 /uv /usr/local/bin/uv
 
 WORKDIR /app
 
-# Copy dependency files first for caching
-COPY pyproject.toml uv.lock ./
+# Les dépendances d'abord, pour profiter du cache de couches
+COPY pyproject.toml uv.lock README.md ./
+RUN uv sync --no-dev --frozen --no-install-project
 
-# Install dependencies
-RUN uv sync --no-dev --frozen
-
-# ── Runtime stage ──
+# ── Étape d'exécution ──
 FROM python:3.11-slim
 
-# Install Playwright system dependencies for Chromium
-RUN apt-get update && apt-get install -y --no-install-recommends \
-    libnss3 \
-    libnspr4 \
-    libatk1.0-0 \
-    libatk-bridge2.0-0 \
-    libcups2 \
-    libdrm2 \
-    libdbus-1-3 \
-    libxkbcommon0 \
-    libatspi2.0-0 \
-    libxcomposite1 \
-    libxdamage1 \
-    libxfixes3 \
-    libxrandr2 \
-    libgbm1 \
-    libpango-1.0-0 \
-    libcairo2 \
-    libasound2 \
-    libwayland-client0 \
-    fonts-liberation \
-    fonts-noto-color-emoji \
+# Certificats à jour pour les connexions IMAP SSL et le webhook Discord
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends ca-certificates tini \
     && rm -rf /var/lib/apt/lists/*
 
 WORKDIR /app
 
-# Copy virtual environment from builder
 COPY --from=builder /app/.venv /app/.venv
+ENV PATH="/app/.venv/bin:$PATH" \
+    PYTHONUNBUFFERED=1 \
+    PYTHONDONTWRITEBYTECODE=1 \
+    STATE_FILE=/app/data/state.json
 
-# Install Playwright browsers
-ENV PATH="/app/.venv/bin:$PATH"
-RUN playwright install chromium
-
-# Copy application code
 COPY src/ ./src/
 
-# Create data and screenshots directories
-RUN mkdir -p data screenshots
+# L'état persistant vit dans un volume
+RUN mkdir -p /app/data \
+    && useradd --create-home --uid 1000 monitor \
+    && chown -R monitor:monitor /app
+USER monitor
 
-# Run the monitoring loop
+VOLUME ["/app/data"]
+
+ENTRYPOINT ["/usr/bin/tini", "--"]
 CMD ["python", "-m", "src.monitor"]

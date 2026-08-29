@@ -2,17 +2,41 @@ name: Build and Push Docker Image
 
 on:
   push:
-    branches: [main]
+    branches:
+      - main
+      - claude/mail-monitoring-discord-bm09oj
     tags: ["v*"]
   pull_request:
     branches: [main]
+  workflow_dispatch:
 
 env:
   REGISTRY: ghcr.io
   IMAGE_NAME: ${{ github.repository }}
+  MAIL_BRANCH: claude/mail-monitoring-discord-bm09oj
 
 jobs:
+  test:
+    name: Tests
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@v5
+        with:
+          enable-cache: true
+
+      - name: Sync dependencies
+        run: uv sync --frozen
+
+      - name: Run tests
+        run: uv run pytest -q
+
   build-and-push:
+    name: Build and push image
+    needs: test
     runs-on: ubuntu-latest
     permissions:
       contents: read
@@ -37,9 +61,11 @@ jobs:
           images: ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}
           tags: |
             type=ref,event=branch
+            type=ref,event=pr
             type=semver,pattern={{version}}
             type=sha,prefix=
             type=raw,value=latest,enable={{is_default_branch}}
+            type=raw,value=mail-monitoring,enable=${{ github.ref == format('refs/heads/{0}', env.MAIL_BRANCH) }}
 
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@v3

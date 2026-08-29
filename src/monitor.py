@@ -1,169 +1,201 @@
 """
-Main monitoring script: orchestrates scraping, diffing, and notifications.
+Boucle principale : surveille une boîte IMAP et notifie Discord à chaque nouveau mail.
+
+Deux modes :
+  * IDLE (défaut) : le serveur prévient dès l'arrivée d'un mail → notification quasi instantanée.
+  * Polling : vérification toutes les CHECK_INTERVAL_SECONDS secondes (repli automatique
+    si le serveur ne supporte pas IDLE).
 """
 
 import argparse
 import logging
-import os
+import signal
 import sys
 import time
-from pathlib import Path
 
-from dotenv import load_dotenv
-from playwright.sync_api import sync_playwright
-
-from src.scraper import scrape_grades
-from src.storage import load_previous_grades, save_grades, find_new_grades
-from src.notifier import send_discord_notification, send_test_notification
-
-# Setup logging
-logging.basicConfig(
-    level=logging.INFO,
-    format="%(asctime)s [%(levelname)s] %(name)s: %(message)s",
-    datefmt="%Y-%m-%d %H:%M:%S",
+from src.config import Config, load_config, setup_logging
+from src.mailbox_client import (
+    fetch_messages,
+    get_uidvalidity,
+    list_uids,
+    open_mailbox,
+    wait_for_activity,
 )
+from src.notifier import notify_new_mail, notify_skipped, send_test_notification
+from src.storage import State
+
 logger = logging.getLogger(__name__)
 
+RECONNECT_DELAY_MIN = 5
+RECONNECT_DELAY_MAX = 300
 
-def load_config() -> dict:
-    """Load configuration from .env file."""
-    load_dotenv()
-
-    config = {
-        "username": os.getenv("MDW_USERNAME", ""),
-        "password": os.getenv("MDW_PASSWORD", ""),
-        "webhook_alert": os.getenv("WEBHOOK_ALERT_URL", ""),
-        "webhook_detail": os.getenv("WEBHOOK_DETAIL_URL", ""),
-        "check_interval": int(os.getenv("CHECK_INTERVAL_MINUTES", "10")),
-    }
-
-    if not config["username"] or not config["password"]:
-        logger.error("MDW_USERNAME and MDW_PASSWORD must be set in .env")
-        sys.exit(1)
-
-    return config
+_running = True
 
 
-def check_grades(config: dict) -> bool:
+def _handle_stop(signum, _frame):
+    global _running
+    logger.info("Signal %s reçu, arrêt en cours...", signal.Signals(signum).name)
+    _running = False
+
+
+def _keep(message, config: Config) -> bool:
+    """Applique les filtres optionnels FILTER_FROM / FILTER_SUBJECT / IGNORE_FROM."""
+    sender = message.from_ or ""
+    subject = message.subject or ""
+
+    if config.ignore_from and config.ignore_from.search(sender):
+        logger.info("Mail ignoré (IGNORE_FROM) : %s", sender)
+        return False
+    if config.filter_from and not config.filter_from.search(sender):
+        logger.debug("Mail filtré (FILTER_FROM) : %s", sender)
+        return False
+    if config.filter_subject and not config.filter_subject.search(subject):
+        logger.debug("Mail filtré (FILTER_SUBJECT) : %s", subject)
+        return False
+    return True
+
+
+def check_once(mailbox, config: Config, state: State) -> int:
     """
-    Run one check cycle: scrape → compare → notify.
-    Returns True if new grades were found.
+    Un cycle de vérification : détecte les nouveaux UID, notifie, met à jour l'état.
+    Retourne le nombre de notifications envoyées.
     """
-    # Ensure screenshots directory exists
-    Path("screenshots").mkdir(exist_ok=True)
+    key = config.account_key
+    uidvalidity = get_uidvalidity(mailbox, config.imap_folder)
+    stored_validity, last_uid = state.get(key)
 
-    logger.info("=" * 50)
-    logger.info("Starting grade check...")
-
-    with sync_playwright() as p:
-        browser = p.chromium.launch(headless=True)
-        context = browser.new_context(
-            viewport={"width": 1920, "height": 1080},
-            user_agent="Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36",
+    if stored_validity is not None and stored_validity != uidvalidity:
+        logger.warning(
+            "UIDVALIDITY modifiée (%s → %s) : les UID connus sont périmés, "
+            "reconstitution d'une référence sans notification",
+            stored_validity,
+            uidvalidity,
         )
-        page = context.new_page()
+        last_uid = None
 
-        try:
-            # Scrape current grades
-            current_grades = scrape_grades(page, config["username"], config["password"])
-
-            if current_grades is None:
-                logger.error("Failed to scrape grades")
-                return False
-
-            if not current_grades:
-                logger.warning("No grades found on page (page may not have loaded correctly)")
-                logger.info("Check screenshots/grades_page.png for debugging")
-                return False
-
-            # Load and compare
-            previous_grades = load_previous_grades()
-            new_grades = find_new_grades(current_grades, previous_grades)
-
-            # Always save current state
-            save_grades(current_grades)
-
-            # Notify if new grades
-            if new_grades:
-                logger.info(f"🎉 {len(new_grades)} new grade(s) found!")
-                send_discord_notification(config["webhook_alert"], config["webhook_detail"], new_grades)
-                return True
-            else:
-                logger.info("No new grades")
-                return False
-
-        except Exception as e:
-            logger.error(f"Error during grade check: {e}", exc_info=True)
-            try:
-                page.screenshot(path="screenshots/error.png", full_page=True)
-                logger.info("Error screenshot saved to screenshots/error.png")
-            except Exception:
-                pass
-            return False
-        finally:
-            context.close()
-            browser.close()
-
-
-def run_once(config: dict):
-    """Run a single check and exit."""
-    logger.info("Running single check...")
-    found = check_grades(config)
-    if found:
-        logger.info("✅ New grades found and notification sent!")
+    # ── Premier démarrage : on note la référence sans spammer l'historique ──
+    if last_uid is None:
+        existing = list_uids(mailbox, None)
+        baseline = max(existing) if existing else 0
+        if config.notify_on_first_run and existing:
+            new_uids = existing[-config.max_notify_per_cycle :]
+            logger.info("Premier démarrage : notification des %s derniers mails", len(new_uids))
+        else:
+            state.set(key, uidvalidity, baseline)
+            logger.info(
+                "Référence initiale posée (%s mail(s) déjà présents, dernier UID %s) — "
+                "aucune notification pour l'historique",
+                len(existing),
+                baseline,
+            )
+            return 0
     else:
-        logger.info("✅ Check complete (no new grades)")
+        new_uids = list_uids(mailbox, last_uid)
+        if not new_uids:
+            logger.debug("Aucun nouveau mail (dernier UID connu : %s)", last_uid)
+            return 0
+        logger.info("%s nouveau(x) mail(s) détecté(s)", len(new_uids))
+
+    highest_uid = max(new_uids)
+    skipped = 0
+    if len(new_uids) > config.max_notify_per_cycle:
+        skipped = len(new_uids) - config.max_notify_per_cycle
+        new_uids = new_uids[-config.max_notify_per_cycle :]
+
+    messages = fetch_messages(mailbox, new_uids, config.mark_seen)
+    to_notify = [message for message in messages if _keep(message, config)]
+
+    sent = notify_new_mail(config, to_notify) if to_notify else 0
+    if skipped:
+        notify_skipped(config, skipped)
+
+    # L'état avance même si un envoi a échoué : mieux vaut une notification
+    # perdue (tracée dans les logs) qu'une boucle de doublons.
+    state.set(key, uidvalidity, highest_uid)
+    return sent
 
 
-def run_loop(config: dict):
-    """Run continuous monitoring loop."""
-    interval = config["check_interval"]
-    logger.info(f"Starting monitoring loop (every {interval} minutes)")
-    logger.info("Press Ctrl+C to stop")
+def run_loop(config: Config, state: State) -> None:
+    """Boucle de surveillance résiliente : reconnexion automatique avec backoff."""
+    delay = RECONNECT_DELAY_MIN
+    idle_supported = config.use_idle
 
-    while True:
+    while _running:
         try:
-            check_grades(config)
-            logger.info(f"Next check in {interval} minutes...")
-            time.sleep(interval * 60)
+            with open_mailbox(config) as mailbox:
+                delay = RECONNECT_DELAY_MIN  # connexion réussie
+                if idle_supported:
+                    logger.info("Mode IDLE actif (réveil au plus tard toutes les %ss)", config.idle_timeout)
+                else:
+                    logger.info("Mode polling actif (toutes les %ss)", config.check_interval)
+
+                while _running:
+                    check_once(mailbox, config, state)
+                    if not _running:
+                        break
+
+                    if idle_supported:
+                        try:
+                            wait_for_activity(mailbox, config.idle_timeout)
+                            continue
+                        except Exception as exc:  # noqa: BLE001 - IDLE non supporté ou coupé
+                            logger.warning("IDLE indisponible (%s), bascule en polling", exc)
+                            idle_supported = False
+                            raise  # on repart sur une connexion propre
+
+                    time.sleep(config.check_interval)
+
         except KeyboardInterrupt:
-            logger.info("Monitoring stopped by user")
+            logger.info("Arrêt demandé par l'utilisateur")
             break
-        except Exception as e:
-            logger.error(f"Unexpected error: {e}", exc_info=True)
-            logger.info(f"Retrying in {interval} minutes...")
-            time.sleep(interval * 60)
+        except Exception as exc:  # noqa: BLE001 - toute erreur réseau/IMAP doit être rattrapée
+            if not _running:
+                break
+            logger.error("Erreur de surveillance : %s", exc, exc_info=logger.isEnabledFor(logging.DEBUG))
+            logger.info("Reconnexion dans %ss...", delay)
+            slept = 0
+            while slept < delay and _running:
+                time.sleep(1)
+                slept += 1
+            delay = min(delay * 2, RECONNECT_DELAY_MAX)
+
+    logger.info("Surveillance arrêtée")
 
 
-def main():
-    parser = argparse.ArgumentParser(description="MDW Notes Monitoring")
-    parser.add_argument(
-        "--once",
-        action="store_true",
-        help="Run a single check and exit",
-    )
-    parser.add_argument(
-        "--test-webhook",
-        action="store_true",
-        help="Send a test notification to the configured webhook",
-    )
+def main() -> None:
+    setup_logging()
+
+    parser = argparse.ArgumentParser(description="Surveillance de boîte mail IMAP → webhook Discord")
+    parser.add_argument("--once", action="store_true", help="Effectue une seule vérification puis quitte")
+    parser.add_argument("--test-webhook", action="store_true", help="Envoie un message de test au webhook Discord")
     args = parser.parse_args()
 
     config = load_config()
 
     if args.test_webhook:
-        logger.info("Sending test webhook notification...")
-        success = send_test_notification(config["webhook_alert"], config["webhook_detail"])
-        if success:
-            logger.info("✅ Test notification sent!")
+        if send_test_notification(config):
+            logger.info("✅ Message de test envoyé sur Discord")
         else:
-            logger.error("❌ Test notification failed")
+            logger.error("❌ Échec de l'envoi du message de test")
+            sys.exit(1)
         return
 
+    signal.signal(signal.SIGTERM, _handle_stop)
+    signal.signal(signal.SIGINT, _handle_stop)
+
+    state = State(config.state_file)
+
     if args.once:
-        run_once(config)
-    else:
-        run_loop(config)
+        try:
+            with open_mailbox(config) as mailbox:
+                sent = check_once(mailbox, config, state)
+            logger.info("Vérification terminée (%s notification(s) envoyée(s))", sent)
+        except Exception as exc:  # noqa: BLE001
+            logger.error("Vérification échouée : %s", exc, exc_info=True)
+            sys.exit(1)
+        return
+
+    run_loop(config, state)
 
 
 if __name__ == "__main__":

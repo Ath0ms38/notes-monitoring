@@ -1,12 +1,13 @@
 .env
 data/
-screenshots/
-downloaded_site/
 .git/
 .github/
 __pycache__/
 *.pyc
 .venv/
+.pytest_cache/
 *.md
 .gitignore
 .env.example
+docker-compose.yml
+tests/

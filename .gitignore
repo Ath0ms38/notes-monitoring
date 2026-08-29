@@ -3,5 +3,4 @@ data/
 __pycache__/
 *.pyc
 .venv/
-downloaded_site/
-screenshots/
+.pytest_cache/

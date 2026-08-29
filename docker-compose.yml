@@ -1,20 +1,14 @@
 services:
-  notes-monitoring:
-    image: ghcr.io/ath0ms38/notes-monitoring:latest
-    # Pour build local, décommenter la ligne suivante :
+  mail-monitoring:
+    image: ghcr.io/ath0ms38/notes-monitoring:mail-monitoring
+    # Pour construire l'image localement, décommenter :
     # build: .
-    container_name: notes-monitoring
+    container_name: mail-monitoring
     restart: unless-stopped
-    environment:
-      - MDW_USERNAME=e1786u
-      - MDW_PASSWORD=CHANGE_ME
-      - WEBHOOK_ALERT_URL=https://discord.com/api/webhooks/CHANGE_ME
-      - WEBHOOK_DETAIL_URL=https://discord.com/api/webhooks/CHANGE_ME
-      - CHECK_INTERVAL_MINUTES=10
+    env_file:
+      - .env
     volumes:
-      - notes-data:/app/data
-      - notes-screenshots:/app/screenshots
+      - mail-data:/app/data
 
 volumes:
-  notes-data:
-  notes-screenshots:
+  mail-data:
